@@ -1,0 +1,6 @@
+{
+  "name": "SandiWiFi — Brankas Sandi Wi-Fi Terenkripsi",
+  "description": "Aplikasi Android (PWA) untuk menyimpan password Wi-Fi yang pernah login sukses dengan enkripsi AES-256-GCM, kode QR instan, dan fitur ekspor-impor data yang aman.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
