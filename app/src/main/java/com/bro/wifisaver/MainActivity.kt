@@ -562,16 +562,18 @@ class MainActivity : AppCompatActivity() {
             .setView(container)
             .setPositiveButton("Hubungkan") { _, _ ->
                 val ssid = ssidInput.text.toString().trim()
-                val security = secOptions[secSpinner.selectedItemPosition]
+                val idx = secSpinner.selectedItemPosition.coerceIn(0, secOptions.lastIndex)
+                val security = secOptions[idx]
                 val pass = if (security == "OPEN") "" else passInput.text.toString()
                 val isHidden = hiddenCheck.isChecked
 
-                if (ssid.isEmpty()) {
-                    Toast.makeText(this, "Nama WiFi (SSID) wajib diisi", Toast.LENGTH_SHORT).show()
+                val ssidBytes = ssid.toByteArray(Charsets.UTF_8).size
+                if (ssidBytes !in 1..32) {
+                    Toast.makeText(this, "Nama WiFi (SSID) harus 1–32 byte", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
-                if (security != "OPEN" && pass.length < 8) {
-                    Toast.makeText(this, "Password WPA2/WPA3 minimal 8 karakter", Toast.LENGTH_SHORT).show()
+                if (security != "OPEN" && pass.length !in 8..63) {
+                    Toast.makeText(this, "Password WPA2/WPA3 harus 8–63 karakter", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
                 connectAndSaveOnSuccess(ssid, pass, security, isHidden)
@@ -586,26 +588,58 @@ class MainActivity : AppCompatActivity() {
         security: String,
         hidden: Boolean
     ) {
-        // Lepaskan callback sebelumnya agar tidak menumpuk di sistem
-        activeCallback?.let { prev ->
+        if (!wifiManager.isWifiEnabled) {
+            Toast.makeText(this, "Nyalakan WiFi terlebih dahulu", Toast.LENGTH_LONG).show()
             try {
-                connectivityManager.unregisterNetworkCallback(prev)
+                startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
             } catch (_: Exception) {
             }
+            return
         }
 
-        val specBuilder = WifiNetworkSpecifier.Builder()
-            .setSsid(ssid)
-            .setIsHiddenSsid(hidden)
-        when (security) {
-            "OPEN" -> { /* tanpa passphrase */ }
-            "WPA3" -> specBuilder.setWpa3Passphrase(password)
-            else -> specBuilder.setWpa2Passphrase(password)
+        val ssidBytes = ssid.toByteArray(Charsets.UTF_8).size
+        if (ssidBytes !in 1..32) {
+            Toast.makeText(this, "Nama WiFi (SSID) tidak valid (1–32 byte)", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (security != "OPEN" && password.length !in 8..63 && security != "WEP") {
+            Toast.makeText(this, "Password WPA2/WPA3 harus 8–63 karakter", Toast.LENGTH_LONG).show()
+            return
         }
 
+        // Lepaskan callback sebelumnya agar tidak menumpuk di sistem
+        activeCallback?.let { prev ->
+            runCatching { connectivityManager.unregisterNetworkCallback(prev) }
+            activeCallback = null
+        }
+
+        val specifier = try {
+            val specBuilder = WifiNetworkSpecifier.Builder()
+                .setSsid(ssid)
+            if (hidden) {
+                specBuilder.setIsHiddenSsid(true)
+            }
+            when (security) {
+                "OPEN" -> { /* tanpa passphrase */ }
+                "WPA3" -> specBuilder.setWpa3Passphrase(password)
+                else -> specBuilder.setWpa2Passphrase(password)
+            }
+            specBuilder.build()
+        } catch (e: Exception) {
+            statusText.text = "Format WiFi tidak didukung sistem"
+            Toast.makeText(
+                this,
+                "Gagal membuat permintaan WiFi: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        // Wajib removeCapability(NET_CAPABILITY_INTERNET) agar Android 10–14 cocok dengan WifiNetworkSpecifier
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .setNetworkSpecifier(specBuilder.build())
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(specifier)
             .build()
 
         statusText.text = if (hidden) {
@@ -616,15 +650,24 @@ class MainActivity : AppCompatActivity() {
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                // PENTING: password HANYA disimpan setelah koneksi benar-benar sukses!
-                saveRecordAfterSuccess(ssid, password, security, hidden)
                 runOnUiThread {
-                    statusText.text = "Terhubung & tersimpan terenkripsi: $ssid"
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Sukses terhubung ke $ssid. Password disimpan terenkripsi.",
-                        Toast.LENGTH_LONG
-                    ).show()
+                    try {
+                        // PENTING: password HANYA disimpan setelah koneksi benar-benar sukses!
+                        saveRecordAfterSuccess(ssid, password, security, hidden)
+                        statusText.text = "Terhubung & tersimpan terenkripsi: $ssid"
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Sukses terhubung ke $ssid. Password disimpan terenkripsi.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } catch (e: Exception) {
+                        statusText.text = "Terhubung ke $ssid (gagal enkripsi lokal)"
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Terhubung, tetapi gagal menyimpan: ${e.localizedMessage}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
 
@@ -633,15 +676,36 @@ class MainActivity : AppCompatActivity() {
                     statusText.text = "Gagal terhubung ke $ssid"
                     Toast.makeText(
                         this@MainActivity,
-                        "Gagal atau dibatalkan. Pastikan SSID (huruf besar/kecil) & sandi benar.",
+                        "Gagal, waktu habis, atau dibatalkan. Pastikan SSID (huruf besar/kecil) & sandi benar.",
                         Toast.LENGTH_LONG
                     ).show()
                 }
             }
         }
 
-        activeCallback = callback
-        connectivityManager.requestNetwork(request, callback)
+        try {
+            activeCallback = callback
+            connectivityManager.requestNetwork(request, callback, 30_000)
+        } catch (e: SecurityException) {
+            activeCallback = null
+            statusText.text = "Izin CHANGE_NETWORK_STATE diperlukan"
+            AlertDialog.Builder(this)
+                .setTitle("Izin Koneksi Ditolak")
+                .setMessage("Sistem menolak permintaan koneksi (${e.localizedMessage}). Pastikan izin CHANGE_NETWORK_STATE ada di AndroidManifest.xml lalu install ulang APK.")
+                .setPositiveButton("Buka Pengaturan WiFi") { _, _ ->
+                    runCatching { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                }
+                .setNegativeButton("Tutup", null)
+                .show()
+        } catch (e: Exception) {
+            activeCallback = null
+            statusText.text = "Gagal memulai koneksi ke $ssid"
+            Toast.makeText(
+                this,
+                "Tidak bisa menghubungi sistem WiFi: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun showExportDialog() {
