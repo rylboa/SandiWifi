@@ -1,27 +1,313 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+package com.bro.wifisaver
 
-    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-permission
-        android:name="android.permission.NEARBY_WIFI_DEVICES"
-        android:usesPermissionFlags="neverForLocation" />
+import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.os.Bundle
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 
-    <application
-        android:label="WiFi Sandi Saver"
-        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+class MainActivity : AppCompatActivity() {
 
-        <activity
-            android:name=".MainActivity"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+    private lateinit var wifi: WifiManager
+    private lateinit var scanList: ListView
+    private lateinit var savedList: ListView
+    private val ssids = mutableListOf<String>()
+    private val savedSsids = mutableListOf<String>()
+    private var callback: ConnectivityManager.NetworkCallback? = null
 
-    </application>
+    // Penyimpanan terenkripsi, isinya: SSID -> password
+    private val prefs by lazy {
+        val key = MasterKey.Builder(this)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+            this,
+            "wifi_saver",
+            key,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
 
-</manifest>
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            try {
+                ssids.clear()
+                @Suppress("DEPRECATION")
+                wifi.scanResults
+                    .map { it.SSID?.trim('"') ?: "" }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .forEach { ssids.add(it) }
+                refreshScanList()
+                Toast.makeText(
+                    context,
+                    "Ditemukan ${ssids.size} WiFi",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } catch (e: Exception) {
+                Toast.makeText(
+                    context,
+                    "Gagal membaca hasil scan: ${e.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 40, 40, 40)
+        }
+
+        val title = TextView(this).apply {
+            text = "WiFi Sandi Saver"
+            textSize = 24f
+        }
+
+        val scanBtn = Button(this).apply { text = "Scan WiFi di Sekitar" }
+
+        val scanLabel = TextView(this).apply {
+            text = "Hasil Scan"
+            textSize = 18f
+            setPadding(0, 30, 0, 10)
+        }
+        scanList = ListView(this)
+
+        val savedLabel = TextView(this).apply {
+            text = "WiFi Tersimpan (sukses terhubung)"
+            textSize = 18f
+            setPadding(0, 30, 0, 10)
+        }
+        savedList = ListView(this)
+
+        val weight = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        )
+
+        root.addView(title)
+        root.addView(scanBtn)
+        root.addView(scanLabel)
+        root.addView(scanList, weight)
+        root.addView(savedLabel)
+        root.addView(savedList, weight)
+        setContentView(root)
+
+        scanBtn.setOnClickListener { scan() }
+
+        scanList.setOnItemClickListener { _, _, position, _ ->
+            if (position in ssids.indices) openWifi(ssids[position])
+        }
+
+        // Klik WiFi tersimpan: lihat password / hubungkan / hapus
+        savedList.setOnItemClickListener { _, _, position, _ ->
+            if (position in savedSsids.indices) openWifi(savedSsids[position])
+        }
+
+        val filter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(receiver, filter)
+        }
+
+        refreshSavedList()
+    }
+
+    private fun refreshScanList() {
+        scanList.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_list_item_1,
+            ssids.map { ssid ->
+                if (prefs.contains(ssid)) "🔐 $ssid (tersimpan)" else "📶 $ssid"
+            }
+        )
+    }
+
+    private fun refreshSavedList() {
+        savedSsids.clear()
+        savedSsids.addAll(prefs.all.keys.sorted())
+        savedList.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_list_item_1,
+            if (savedSsids.isEmpty()) listOf("Belum ada WiFi tersimpan")
+            else savedSsids.map { "✅ $it" }
+        )
+    }
+
+    private fun scan() {
+        try {
+            val permission = if (Build.VERSION.SDK_INT >= 33) {
+                Manifest.permission.NEARBY_WIFI_DEVICES
+            } else {
+                Manifest.permission.ACCESS_FINE_LOCATION
+            }
+            if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(this, arrayOf(permission), 1)
+                return
+            }
+            if (!wifi.isWifiEnabled) {
+                Toast.makeText(this, "Nyalakan WiFi dulu bro", Toast.LENGTH_LONG).show()
+                return
+            }
+            @Suppress("DEPRECATION")
+            if (wifi.startScan()) {
+                Toast.makeText(this, "Memindai...", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Scan ditolak sistem, tunggu sebentar. Pastikan Lokasi/GPS menyala",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this, "Error scan: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1 && grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            scan()
+        } else if (requestCode == 1) {
+            Toast.makeText(this, "Izin ditolak, tidak bisa scan WiFi", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun openWifi(ssid: String) {
+        val saved = prefs.getString(ssid, null)
+        if (saved != null) {
+            AlertDialog.Builder(this)
+                .setTitle(ssid)
+                .setMessage("Password tersimpan: $saved")
+                .setPositiveButton("Hubungkan") { _, _ -> connect(ssid, saved) }
+                .setNeutralButton("Hapus") { _, _ ->
+                    prefs.edit().remove(ssid).apply()
+                    refreshSavedList()
+                    refreshScanList()
+                    Toast.makeText(this, "Dihapus dari tersimpan", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Tutup", null)
+                .show()
+            return
+        }
+
+        val input = EditText(this).apply {
+            hint = "Password WiFi (kosongkan jika jaringan terbuka)"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Hubungkan ke $ssid")
+            .setView(input)
+            .setPositiveButton("Hubungkan") { _, _ ->
+                connect(ssid, input.text.toString())
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun connect(ssid: String, password: String) {
+        try {
+            if (password.isNotEmpty() && password.length < 8) {
+                Toast.makeText(this, "Password WiFi minimal 8 karakter bro", Toast.LENGTH_LONG).show()
+                return
+            }
+
+            val builder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+            if (password.isNotEmpty()) builder.setWpa2Passphrase(password)
+
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .setNetworkSpecifier(builder.build())
+                .build()
+
+            val cm = getSystemService(ConnectivityManager::class.java)
+            callback?.let {
+                try { cm.unregisterNetworkCallback(it) } catch (_: Exception) {}
+            }
+
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runOnUiThread {
+                        // === FASILITAS SIMPAN ===
+                        // SSID + password disimpan HANYA saat sukses terhubung
+                        prefs.edit().putString(ssid, password).apply()
+                        refreshSavedList()
+                        refreshScanList()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "✅ Sukses terhubung ke $ssid\nSSID & password tersimpan",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+
+                override fun onUnavailable() {
+                    runOnUiThread {
+                        // Gagal = tidak disimpan
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Gagal terhubung, tidak disimpan. Password salah atau dibatalkan",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+            callback = cb
+
+            Toast.makeText(
+                this,
+                "Tunggu dialog dari sistem, lalu klik Hubungkan/Sambungkan",
+                Toast.LENGTH_LONG
+            ).show()
+            cm.requestNetwork(request, cb)
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "Error: ${e.javaClass.simpleName} - ${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(receiver) } catch (_: Exception) {}
+        callback?.let {
+            try {
+                getSystemService(ConnectivityManager::class.java)
+                    .unregisterNetworkCallback(it)
+            } catch (_: Exception) {}
+        }
+        super.onDestroy()
+    }
+}
