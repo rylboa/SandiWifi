@@ -38,18 +38,21 @@ class MainActivity : AppCompatActivity() {
     private val savedSsids = mutableListOf<String>()
     private var callback: ConnectivityManager.NetworkCallback? = null
 
-    private val prefs by lazy {
-        val key = MasterKey.Builder(this)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
+    // SSID -> password
+    private val prefs by lazy { encryptedPrefs("wifi_saver") }
+    // SSID -> true kalau jaringan tersembunyi
+    private val metaPrefs by lazy { encryptedPrefs("wifi_meta") }
+
+    private fun encryptedPrefs(name: String) =
         EncryptedSharedPreferences.create(
             this,
-            "wifi_saver",
-            key,
+            name,
+            MasterKey.Builder(this)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build(),
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
-    }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -83,6 +86,7 @@ class MainActivity : AppCompatActivity() {
             textSize = 24f
         }
         val scanBtn = Button(this).apply { text = "Scan WiFi di Sekitar" }
+        val hiddenBtn = Button(this).apply { text = "+ Tambah WiFi Tersembunyi" }
         val scanLabel = TextView(this).apply {
             text = "Hasil Scan"
             textSize = 18f
@@ -98,6 +102,7 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(title)
         root.addView(scanBtn)
+        root.addView(hiddenBtn)
         root.addView(scanLabel)
         root.addView(
             scanList,
@@ -111,6 +116,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
 
         scanBtn.setOnClickListener { scan() }
+        hiddenBtn.setOnClickListener { addHiddenWifi() }
 
         scanList.setOnItemClickListener { _, _, position, _ ->
             if (position in results.indices) {
@@ -155,7 +161,10 @@ class MainActivity : AppCompatActivity() {
             this,
             android.R.layout.simple_list_item_1,
             if (savedSsids.isEmpty()) listOf("Belum ada WiFi tersimpan")
-            else savedSsids.map { "✅ $it" }
+            else savedSsids.map { ssid ->
+                if (metaPrefs.getBoolean(ssid, false)) "🙈 $ssid (tersembunyi)"
+                else "✅ $ssid"
+            }
         )
     }
 
@@ -200,15 +209,47 @@ class MainActivity : AppCompatActivity() {
         ) scan()
     }
 
+    // Tambah manual jaringan yang SSID-nya disembunyikan
+    private fun addHiddenWifi() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(50, 20, 50, 0)
+        }
+        val ssidInput = EditText(this).apply { hint = "Nama SSID tersembunyi" }
+        val passInput = EditText(this).apply { hint = "Password WiFi" }
+        layout.addView(ssidInput)
+        layout.addView(passInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("WiFi Tersembunyi")
+            .setView(layout)
+            .setPositiveButton("Hubungkan") { _, _ ->
+                val ssid = ssidInput.text.toString().trim()
+                if (ssid.isEmpty()) {
+                    Toast.makeText(this, "SSID tidak boleh kosong", Toast.LENGTH_SHORT).show()
+                } else {
+                    connect(ssid, passInput.text.toString(), null, hidden = true)
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
     private fun openWifi(ssid: String, result: ScanResult?) {
+        // Kalau tidak ada di hasil scan tapi pernah ditandai tersembunyi,
+        // atau memang tidak terbaca scan, anggap tersembunyi
+        val hidden = metaPrefs.getBoolean(ssid, false) || result == null
         val saved = prefs.getString(ssid, null)
         if (saved != null) {
             AlertDialog.Builder(this)
                 .setTitle(ssid)
                 .setMessage("Password tersimpan: $saved")
-                .setPositiveButton("Hubungkan") { _, _ -> connect(ssid, saved, result) }
+                .setPositiveButton("Hubungkan") { _, _ ->
+                    connect(ssid, saved, result, hidden)
+                }
                 .setNeutralButton("Hapus") { _, _ ->
                     prefs.edit().remove(ssid).apply()
+                    metaPrefs.edit().remove(ssid).apply()
                     refreshSavedList()
                     refreshScanList()
                 }
@@ -223,13 +264,18 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Hubungkan ke $ssid")
             .setView(input)
             .setPositiveButton("Hubungkan") { _, _ ->
-                connect(ssid, input.text.toString(), result)
+                connect(ssid, input.text.toString(), result, hidden = false)
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
-    private fun connect(ssid: String, password: String, result: ScanResult?) {
+    private fun connect(
+        ssid: String,
+        password: String,
+        result: ScanResult?,
+        hidden: Boolean
+    ) {
         try {
             if (password.isNotEmpty() && password.length < 8) {
                 Toast.makeText(this, "Password WiFi minimal 8 karakter bro", Toast.LENGTH_LONG).show()
@@ -237,21 +283,19 @@ class MainActivity : AppCompatActivity() {
             }
 
             val caps = result?.capabilities ?: ""
-            val builder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+            val builder = WifiNetworkSpecifier.Builder()
+                .setSsid(ssid)
+                .setIsHiddenSsid(hidden)
 
-            // Kunci ke router persis yang dipilih dari hasil scan
             result?.BSSID?.let { bssid ->
                 try { builder.setBssid(MacAddress.fromString(bssid)) } catch (_: Exception) {}
             }
 
             if (password.isNotEmpty()) {
-                when {
-                    caps.contains("SAE") && !caps.contains("PSK") ->
-                        builder.setWpa3Passphrase(password)
-                    caps.contains("SAE") && caps.contains("PSK") ->
-                        builder.setWpa2Passphrase(password)
-                    else ->
-                        builder.setWpa2Passphrase(password)
+                if (caps.contains("SAE") && !caps.contains("PSK")) {
+                    builder.setWpa3Passphrase(password)
+                } else {
+                    builder.setWpa2Passphrase(password)
                 }
             }
 
@@ -270,6 +314,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onAvailable(network: Network) {
                     runOnUiThread {
                         prefs.edit().putString(ssid, password).apply()
+                        metaPrefs.edit().putBoolean(ssid, hidden).apply()
                         refreshSavedList()
                         refreshScanList()
                         Toast.makeText(
