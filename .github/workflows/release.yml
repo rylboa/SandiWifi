@@ -1,0 +1,73 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versi rilis, contoh v1.0.0"
+        required: true
+        default: "v1.0"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ambil kode
+        uses: actions/checkout@v4
+
+      - name: Siapkan JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Siapkan Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Buat debug keystore
+        run: |
+          mkdir -p ~/.android
+          keytool -genkeypair -v \
+            -keystore ~/.android/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Build APK release
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Ganti nama APK
+        run: |
+          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          cp app/build/outputs/apk/release/app-release.apk \
+             "WiFi-Sandi-Saver-$VERSION.apk"
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+
+      - name: Terbitkan GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.VERSION }}
+          name: WiFi Sandi Saver ${{ env.VERSION }}
+          body: |
+            ## 📶 WiFi Sandi Saver ${{ env.VERSION }}
+
+            Unduh file APK di bawah ini, lalu install di HP Android 10 ke atas.
+
+            ### Fitur
+            - Scan WiFi di sekitar
+            - Simpan SSID & password otomatis setelah sukses terhubung
+            - Dukungan WiFi tersembunyi
+            - Salin password, QR Code, dan bagikan QR
+            - Cadangkan & pulihkan daftar WiFi
+          files: WiFi-Sandi-Saver-*.apk
