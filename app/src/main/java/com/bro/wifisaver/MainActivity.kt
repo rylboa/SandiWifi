@@ -2,15 +2,20 @@ package com.bro.wifisaver
 
 import android.Manifest
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.MacAddress
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
@@ -19,15 +24,24 @@ import android.os.Bundle
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import androidx.core.content.FileProvider
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,9 +52,7 @@ class MainActivity : AppCompatActivity() {
     private val savedSsids = mutableListOf<String>()
     private var callback: ConnectivityManager.NetworkCallback? = null
 
-    // SSID -> password
     private val prefs by lazy { encryptedPrefs("wifi_saver") }
-    // SSID -> true kalau jaringan tersembunyi
     private val metaPrefs by lazy { encryptedPrefs("wifi_meta") }
 
     private fun encryptedPrefs(name: String) =
@@ -53,6 +65,16 @@ class MainActivity : AppCompatActivity() {
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
+
+    // Cadangkan: pengguna memilih lokasi file sendiri
+    private val exportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> if (uri != null) exportBackup(uri) }
+
+    // Pulihkan: pengguna memilih file cadangan
+    private val importLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) importBackup(uri) }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -87,6 +109,21 @@ class MainActivity : AppCompatActivity() {
         }
         val scanBtn = Button(this).apply { text = "Scan WiFi di Sekitar" }
         val hiddenBtn = Button(this).apply { text = "+ Tambah WiFi Tersembunyi" }
+
+        val backupRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val exportBtn = Button(this).apply { text = "💾 Cadangkan" }
+        val importBtn = Button(this).apply { text = "📂 Pulihkan" }
+        backupRow.addView(
+            exportBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        backupRow.addView(
+            importBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
         val scanLabel = TextView(this).apply {
             text = "Hasil Scan"
             textSize = 18f
@@ -103,6 +140,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
         root.addView(scanBtn)
         root.addView(hiddenBtn)
+        root.addView(backupRow)
         root.addView(scanLabel)
         root.addView(
             scanList,
@@ -117,6 +155,16 @@ class MainActivity : AppCompatActivity() {
 
         scanBtn.setOnClickListener { scan() }
         hiddenBtn.setOnClickListener { addHiddenWifi() }
+        exportBtn.setOnClickListener {
+            if (prefs.all.isEmpty()) {
+                Toast.makeText(this, "Belum ada yang bisa dicadangkan", Toast.LENGTH_SHORT).show()
+            } else {
+                exportLauncher.launch("wifi-saver-cadangan.json")
+            }
+        }
+        importBtn.setOnClickListener {
+            importLauncher.launch(arrayOf("application/json", "*/*"))
+        }
 
         scanList.setOnItemClickListener { _, _, position, _ ->
             if (position in results.indices) {
@@ -209,7 +257,6 @@ class MainActivity : AppCompatActivity() {
         ) scan()
     }
 
-    // Tambah manual jaringan yang SSID-nya disembunyikan
     private fun addHiddenWifi() {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -236,22 +283,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openWifi(ssid: String, result: ScanResult?) {
-        // Kalau tidak ada di hasil scan tapi pernah ditandai tersembunyi,
-        // atau memang tidak terbaca scan, anggap tersembunyi
         val hidden = metaPrefs.getBoolean(ssid, false) || result == null
         val saved = prefs.getString(ssid, null)
         if (saved != null) {
+            val options = arrayOf(
+                "🔌 Hubungkan",
+                "📋 Salin Password",
+                "📷 Tampilkan QR Code",
+                "📤 Bagikan QR Code",
+                "🗑️ Hapus"
+            )
             AlertDialog.Builder(this)
                 .setTitle(ssid)
                 .setMessage("Password tersimpan: $saved")
-                .setPositiveButton("Hubungkan") { _, _ ->
-                    connect(ssid, saved, result, hidden)
-                }
-                .setNeutralButton("Hapus") { _, _ ->
-                    prefs.edit().remove(ssid).apply()
-                    metaPrefs.edit().remove(ssid).apply()
-                    refreshSavedList()
-                    refreshScanList()
+                .setItems(options) { _, which ->
+                    when (which) {
+                        0 -> connect(ssid, saved, result, hidden)
+                        1 -> copyPassword(saved)
+                        2 -> showQr(ssid, saved, hidden)
+                        3 -> shareQr(ssid, saved, hidden)
+                        4 -> {
+                            prefs.edit().remove(ssid).apply()
+                            metaPrefs.edit().remove(ssid).apply()
+                            refreshSavedList()
+                            refreshScanList()
+                        }
+                    }
                 }
                 .setNegativeButton("Tutup", null)
                 .show()
@@ -268,6 +325,119 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Batal", null)
             .show()
+    }
+
+    private fun copyPassword(password: String) {
+        val clipboard = getSystemService(ClipboardManager::class.java)
+        clipboard.setPrimaryClip(ClipData.newPlainText("password wifi", password))
+        Toast.makeText(this, "📋 Password tersalin", Toast.LENGTH_SHORT).show()
+    }
+
+    // Format QR WiFi standar, bisa dipindai kamera HP lain
+    private fun wifiQrText(ssid: String, password: String, hidden: Boolean): String {
+        fun esc(s: String) = s.replace("\\", "\\\\")
+            .replace(";", "\\;").replace(",", "\\,")
+            .replace(":", "\\:").replace("\"", "\\\"")
+        val type = if (password.isEmpty()) "nopass" else "WPA"
+        val h = if (hidden) "H:true;" else ""
+        return "WIFI:T:$type;S:${esc(ssid)};P:${esc(password)};$h;"
+    }
+
+    private fun makeQrBitmap(text: String, size: Int = 800): Bitmap {
+        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+        for (x in 0 until size) {
+            for (y in 0 until size) {
+                bitmap.setPixel(x, y, if (matrix[x, y]) Color.BLACK else Color.WHITE)
+            }
+        }
+        return bitmap
+    }
+
+    private fun showQr(ssid: String, password: String, hidden: Boolean) {
+        try {
+            val image = ImageView(this).apply {
+                setImageBitmap(makeQrBitmap(wifiQrText(ssid, password, hidden)))
+                setPadding(40, 40, 40, 40)
+                adjustViewBounds = true
+            }
+            AlertDialog.Builder(this)
+                .setTitle(ssid)
+                .setMessage("Pindai dengan kamera HP lain untuk langsung terhubung")
+                .setView(image)
+                .setPositiveButton("Bagikan") { _, _ -> shareQr(ssid, password, hidden) }
+                .setNegativeButton("Tutup", null)
+                .show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Gagal membuat QR: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun shareQr(ssid: String, password: String, hidden: Boolean) {
+        try {
+            val dir = File(cacheDir, "qr").apply { mkdirs() }
+            val file = File(dir, "wifi-qr.png")
+            FileOutputStream(file).use { out ->
+                makeQrBitmap(wifiQrText(ssid, password, hidden))
+                    .compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_TEXT, "WiFi: $ssid")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Bagikan QR WiFi"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Gagal membagikan: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun exportBackup(uri: Uri) {
+        try {
+            val array = JSONArray()
+            for ((ssid, value) in prefs.all) {
+                array.put(
+                    JSONObject()
+                        .put("ssid", ssid)
+                        .put("password", value.toString())
+                        .put("hidden", metaPrefs.getBoolean(ssid, false))
+                )
+            }
+            val root = JSONObject()
+                .put("app", "WiFi Sandi Saver")
+                .put("version", 1)
+                .put("networks", array)
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(root.toString(2).toByteArray())
+            }
+            Toast.makeText(this, "💾 Cadangan tersimpan (${array.length()} WiFi)", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Gagal mencadangkan: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun importBackup(uri: Uri) {
+        try {
+            val text = contentResolver.openInputStream(uri)
+                ?.bufferedReader()?.readText()
+                ?: throw Exception("File kosong")
+            val array = JSONObject(text).getJSONArray("networks")
+            var count = 0
+            for (i in 0 until array.length()) {
+                val item = array.getJSONObject(i)
+                val ssid = item.getString("ssid")
+                prefs.edit().putString(ssid, item.optString("password")).apply()
+                metaPrefs.edit().putBoolean(ssid, item.optBoolean("hidden", false)).apply()
+                count++
+            }
+            refreshSavedList()
+            refreshScanList()
+            Toast.makeText(this, "📂 $count WiFi berhasil dipulihkan", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Gagal memulihkan: ${e.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun connect(
