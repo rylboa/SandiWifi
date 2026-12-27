@@ -20,14 +20,17 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import android.view.View
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -45,6 +48,7 @@ data class SavedWifiRecord(
     val ssid: String,
     val password: String,
     val security: String,
+    val hidden: Boolean,
     val lastConnectedAt: String,
     val connectCount: Int
 )
@@ -150,8 +154,17 @@ class MainActivity : AppCompatActivity() {
         actionRow.addView(savedBtn)
         actionRow.addView(exportBtn)
 
+        val manualHiddenBtn = createStyledButton("+ Tambah WiFi Manual (Tersembunyi)", Color.WHITE, tealPrimary, outlined = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 16
+            }
+        }
+
         statusText = TextView(this).apply {
-            text = "Tekan Scan WiFi untuk memindai jaringan di sekitar"
+            text = "Tekan Scan WiFi atau tambah jaringan tersembunyi secara manual"
             textSize = 13f
             setTextColor(mutedInk)
             setPadding(0, 24, 0, 12)
@@ -169,6 +182,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
         root.addView(subtitle)
         root.addView(actionRow)
+        root.addView(manualHiddenBtn)
         root.addView(statusText)
         root.addView(listView)
         setContentView(root)
@@ -176,6 +190,7 @@ class MainActivity : AppCompatActivity() {
         scanBtn.setOnClickListener { startWifiScan() }
         savedBtn.setOnClickListener { showSavedOnly() }
         exportBtn.setOnClickListener { showExportDialog() }
+        manualHiddenBtn.setOnClickListener { openManualHiddenDialog() }
         listView.setOnItemClickListener { _, _, position, _ ->
             if (position in displayedSsids.indices) {
                 openWifiDialog(displayedSsids[position])
@@ -339,11 +354,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val labels = records.map { rec ->
-            "${rec.ssid} • ${rec.security} • ${rec.connectCount}x terhubung"
+            val hiddenTag = if (rec.hidden) " • Tersembunyi" else ""
+            "${rec.ssid} • ${rec.security}$hiddenTag • ${rec.connectCount}x terhubung"
         }
         listView.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
         statusText.text = if (records.isEmpty()) {
-            "Belum ada WiFi tersimpan. Tekan Scan WiFi untuk mulai."
+            "Belum ada WiFi tersimpan. Tekan Scan WiFi atau tambah manual."
         } else {
             "${records.size} jaringan tersimpan terenkripsi"
         }
@@ -357,21 +373,23 @@ class MainActivity : AppCompatActivity() {
                 ssid = ssid,
                 password = obj.optString("password", ""),
                 security = obj.optString("security", "WPA2"),
+                hidden = obj.optBoolean("hidden", false),
                 lastConnectedAt = obj.optString("lastConnectedAt", ""),
                 connectCount = obj.optInt("connectCount", 1)
             )
         } catch (_: Exception) {
             // Kompatibel jika sebelumnya tersimpan sebagai teks biasa
-            SavedWifiRecord(ssid, raw, "WPA2", nowIso(), 1)
+            SavedWifiRecord(ssid, raw, "WPA2", false, nowIso(), 1)
         }
     }
 
-    private fun saveRecordAfterSuccess(ssid: String, password: String, security: String) {
+    private fun saveRecordAfterSuccess(ssid: String, password: String, security: String, hidden: Boolean) {
         val existing = loadSavedRecord(ssid)
         val count = (existing?.connectCount ?: 0) + 1
         val obj = JSONObject().apply {
             put("password", password)
             put("security", security)
+            put("hidden", hidden)
             put("lastConnectedAt", nowIso())
             put("connectCount", count)
         }
@@ -393,11 +411,12 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.VERTICAL
                 setPadding(60, 24, 60, 12)
             }
+            val hiddenLabel = if (saved.hidden) " • Tersembunyi" else ""
             val infoView = TextView(this).apply {
                 text = if (saved.security == "OPEN") {
-                    "Jaringan terbuka (tanpa kata sandi) • Terhubung ${saved.connectCount}x"
+                    "Jaringan terbuka (tanpa kata sandi)$hiddenLabel • Terhubung ${saved.connectCount}x"
                 } else {
-                    "Sandi tersimpan: •••••••••••• (${saved.security})"
+                    "Sandi tersimpan: •••••••••••• (${saved.security}$hiddenLabel)"
                 }
                 textSize = 14f
             }
@@ -408,9 +427,9 @@ class MainActivity : AppCompatActivity() {
                     text = "Tampilkan kata sandi"
                     setOnCheckedChangeListener { _, checked ->
                         infoView.text = if (checked) {
-                            "Sandi tersimpan: ${saved.password} (${saved.security})"
+                            "Sandi tersimpan: ${saved.password} (${saved.security}$hiddenLabel)"
                         } else {
-                            "Sandi tersimpan: •••••••••••• (${saved.security})"
+                            "Sandi tersimpan: •••••••••••• (${saved.security}$hiddenLabel)"
                         }
                     }
                 }
@@ -421,7 +440,7 @@ class MainActivity : AppCompatActivity() {
                 .setTitle(ssid)
                 .setView(container)
                 .setPositiveButton("Hubungkan") { _, _ ->
-                    connectAndSaveOnSuccess(ssid, saved.password, saved.security)
+                    connectAndSaveOnSuccess(ssid, saved.password, saved.security, saved.hidden)
                 }
                 .setNeutralButton("Hapus") { _, _ ->
                     prefs.edit().remove(ssid).apply()
@@ -438,7 +457,7 @@ class MainActivity : AppCompatActivity() {
                 .setTitle("Hubungkan ke $ssid")
                 .setMessage("Jaringan ini tidak menggunakan kata sandi. Android akan menampilkan dialog konfirmasi resmi.")
                 .setPositiveButton("Hubungkan") { _, _ ->
-                    connectAndSaveOnSuccess(ssid, "", "OPEN")
+                    connectAndSaveOnSuccess(ssid, "", "OPEN", false)
                 }
                 .setNegativeButton("Batal", null)
                 .show()
@@ -477,13 +496,96 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Password WPA/WPA2/WPA3 minimal 8 karakter", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
-                connectAndSaveOnSuccess(ssid, pass, security)
+                connectAndSaveOnSuccess(ssid, pass, security, false)
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
-    private fun connectAndSaveOnSuccess(ssid: String, password: String, security: String) {
+    private fun openManualHiddenDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(60, 24, 60, 12)
+        }
+
+        val ssidInput = EditText(this).apply {
+            hint = "Nama WiFi / SSID (huruf besar/kecil sesuai)"
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+
+        val secOptions = arrayOf("WPA2", "WPA3", "OPEN")
+        val secLabels = arrayOf("WPA2 (Umum)", "WPA3", "Terbuka (Tanpa Sandi)")
+        val secSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, secLabels)
+        }
+
+        val passInput = EditText(this).apply {
+            hint = "Password WiFi"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+
+        val showPassCheck = CheckBox(this).apply {
+            text = "Tampilkan password"
+            setOnCheckedChangeListener { _, checked ->
+                passInput.inputType = if (checked) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                passInput.setSelection(passInput.text.length)
+            }
+        }
+
+        val hiddenCheck = CheckBox(this).apply {
+            text = "Jaringan tersembunyi (Hidden SSID)"
+            isChecked = true
+        }
+
+        secSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val isOpen = secOptions[position] == "OPEN"
+                passInput.visibility = if (isOpen) View.GONE else View.VISIBLE
+                showPassCheck.visibility = if (isOpen) View.GONE else View.VISIBLE
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        container.addView(ssidInput)
+        container.addView(secSpinner)
+        container.addView(passInput)
+        container.addView(showPassCheck)
+        container.addView(hiddenCheck)
+
+        AlertDialog.Builder(this)
+            .setTitle("Tambah WiFi Manual")
+            .setMessage("Cocok untuk jaringan yang SSID-nya disembunyikan. Sandi disimpan terenkripsi hanya setelah sukses terhubung.")
+            .setView(container)
+            .setPositiveButton("Hubungkan") { _, _ ->
+                val ssid = ssidInput.text.toString().trim()
+                val security = secOptions[secSpinner.selectedItemPosition]
+                val pass = if (security == "OPEN") "" else passInput.text.toString()
+                val isHidden = hiddenCheck.isChecked
+
+                if (ssid.isEmpty()) {
+                    Toast.makeText(this, "Nama WiFi (SSID) wajib diisi", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (security != "OPEN" && pass.length < 8) {
+                    Toast.makeText(this, "Password WPA2/WPA3 minimal 8 karakter", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                connectAndSaveOnSuccess(ssid, pass, security, isHidden)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun connectAndSaveOnSuccess(
+        ssid: String,
+        password: String,
+        security: String,
+        hidden: Boolean
+    ) {
         // Lepaskan callback sebelumnya agar tidak menumpuk di sistem
         activeCallback?.let { prev ->
             try {
@@ -492,7 +594,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val specBuilder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+        val specBuilder = WifiNetworkSpecifier.Builder()
+            .setSsid(ssid)
+            .setIsHiddenSsid(hidden)
         when (security) {
             "OPEN" -> { /* tanpa passphrase */ }
             "WPA3" -> specBuilder.setWpa3Passphrase(password)
@@ -504,12 +608,16 @@ class MainActivity : AppCompatActivity() {
             .setNetworkSpecifier(specBuilder.build())
             .build()
 
-        statusText.text = "Menunggu konfirmasi sistem untuk $ssid..."
+        statusText.text = if (hidden) {
+            "Mencari & menghubungkan ke jaringan tersembunyi $ssid..."
+        } else {
+            "Menunggu konfirmasi sistem untuk $ssid..."
+        }
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 // PENTING: password HANYA disimpan setelah koneksi benar-benar sukses!
-                saveRecordAfterSuccess(ssid, password, security)
+                saveRecordAfterSuccess(ssid, password, security, hidden)
                 runOnUiThread {
                     statusText.text = "Terhubung & tersimpan terenkripsi: $ssid"
                     Toast.makeText(
@@ -525,7 +633,7 @@ class MainActivity : AppCompatActivity() {
                     statusText.text = "Gagal terhubung ke $ssid"
                     Toast.makeText(
                         this@MainActivity,
-                        "Gagal atau dibatalkan. Password tidak disimpan.",
+                        "Gagal atau dibatalkan. Pastikan SSID (huruf besar/kecil) & sandi benar.",
                         Toast.LENGTH_LONG
                     ).show()
                 }
@@ -566,6 +674,7 @@ class MainActivity : AppCompatActivity() {
                     put("ssid", rec.ssid)
                     put("password", rec.password)
                     put("security", rec.security)
+                    put("hidden", rec.hidden)
                     put("category", "Lainnya")
                     put("lastConnectedAt", rec.lastConnectedAt)
                     put("connectCount", rec.connectCount)
@@ -583,11 +692,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildCsvExport(): String {
         val sb = StringBuilder()
-        sb.appendLine("SSID,Password,Keamanan,Kategori,Terakhir Terhubung,Jumlah Koneksi")
+        sb.appendLine("SSID,Password,Keamanan,Kategori,Terakhir Terhubung,Jumlah Koneksi,Tersembunyi")
         getAllSavedRecords().forEach { rec ->
             val safeSsid = csvEscape(rec.ssid)
             val safePass = csvEscape(rec.password)
-            sb.appendLine("$safeSsid,$safePass,${rec.security},Lainnya,${rec.lastConnectedAt},${rec.connectCount}")
+            val hidLabel = if (rec.hidden) "Ya" else "Tidak"
+            sb.appendLine("$safeSsid,$safePass,${rec.security},Lainnya,${rec.lastConnectedAt},${rec.connectCount},$hidLabel")
         }
         return sb.toString()
     }
