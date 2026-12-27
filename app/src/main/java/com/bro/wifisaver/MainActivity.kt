@@ -7,9 +7,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.MacAddress
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.ScanResult
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
@@ -32,11 +34,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wifi: WifiManager
     private lateinit var scanList: ListView
     private lateinit var savedList: ListView
-    private val ssids = mutableListOf<String>()
+    private val results = mutableListOf<ScanResult>()
     private val savedSsids = mutableListOf<String>()
     private var callback: ConnectivityManager.NetworkCallback? = null
 
-    // Penyimpanan terenkripsi, isinya: SSID -> password
     private val prefs by lazy {
         val key = MasterKey.Builder(this)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -53,25 +54,18 @@ class MainActivity : AppCompatActivity() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             try {
-                ssids.clear()
+                results.clear()
                 @Suppress("DEPRECATION")
                 wifi.scanResults
-                    .map { it.SSID?.trim('"') ?: "" }
-                    .filter { it.isNotBlank() }
-                    .distinct()
-                    .forEach { ssids.add(it) }
+                    .filter { !it.SSID.isNullOrBlank() }
+                    .groupBy { it.SSID.trim('"') }
+                    .map { (_, list) -> list.maxByOrNull { it.level }!! }
+                    .sortedByDescending { it.level }
+                    .forEach { results.add(it) }
                 refreshScanList()
-                Toast.makeText(
-                    context,
-                    "Ditemukan ${ssids.size} WiFi",
-                    Toast.LENGTH_SHORT
-                ).show()
+                Toast.makeText(context, "Ditemukan ${results.size} WiFi", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
-                Toast.makeText(
-                    context,
-                    "Gagal membaca hasil scan: ${e.message}",
-                    Toast.LENGTH_LONG
-                ).show()
+                Toast.makeText(context, "Gagal membaca scan: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -84,21 +78,17 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 40, 40, 40)
         }
-
         val title = TextView(this).apply {
             text = "WiFi Sandi Saver"
             textSize = 24f
         }
-
         val scanBtn = Button(this).apply { text = "Scan WiFi di Sekitar" }
-
         val scanLabel = TextView(this).apply {
             text = "Hasil Scan"
             textSize = 18f
             setPadding(0, 30, 0, 10)
         }
         scanList = ListView(this)
-
         val savedLabel = TextView(this).apply {
             text = "WiFi Tersimpan (sukses terhubung)"
             textSize = 18f
@@ -106,27 +96,34 @@ class MainActivity : AppCompatActivity() {
         }
         savedList = ListView(this)
 
-        val weight = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        )
-
         root.addView(title)
         root.addView(scanBtn)
         root.addView(scanLabel)
-        root.addView(scanList, weight)
+        root.addView(
+            scanList,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
         root.addView(savedLabel)
-        root.addView(savedList, weight)
+        root.addView(
+            savedList,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
         setContentView(root)
 
         scanBtn.setOnClickListener { scan() }
 
         scanList.setOnItemClickListener { _, _, position, _ ->
-            if (position in ssids.indices) openWifi(ssids[position])
+            if (position in results.indices) {
+                val r = results[position]
+                openWifi(r.SSID.trim('"'), r)
+            }
         }
-
-        // Klik WiFi tersimpan: lihat password / hubungkan / hapus
         savedList.setOnItemClickListener { _, _, position, _ ->
-            if (position in savedSsids.indices) openWifi(savedSsids[position])
+            if (position in savedSsids.indices) {
+                val ssid = savedSsids[position]
+                val r = results.firstOrNull { it.SSID.trim('"') == ssid }
+                openWifi(ssid, r)
+            }
         }
 
         val filter = IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
@@ -135,7 +132,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             registerReceiver(receiver, filter)
         }
-
         refreshSavedList()
     }
 
@@ -143,8 +139,11 @@ class MainActivity : AppCompatActivity() {
         scanList.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_list_item_1,
-            ssids.map { ssid ->
-                if (prefs.contains(ssid)) "🔐 $ssid (tersimpan)" else "📶 $ssid"
+            results.map { r ->
+                val ssid = r.SSID.trim('"')
+                val band = if (r.frequency > 4000) "5GHz" else "2.4GHz"
+                val lock = if (prefs.contains(ssid)) "🔐" else "📶"
+                "$lock $ssid  ($band, ${r.level} dBm)"
             }
         )
     }
@@ -198,56 +197,67 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 1 && grantResults.isNotEmpty() &&
             grantResults[0] == PackageManager.PERMISSION_GRANTED
-        ) {
-            scan()
-        } else if (requestCode == 1) {
-            Toast.makeText(this, "Izin ditolak, tidak bisa scan WiFi", Toast.LENGTH_LONG).show()
-        }
+        ) scan()
     }
 
-    private fun openWifi(ssid: String) {
+    private fun openWifi(ssid: String, result: ScanResult?) {
         val saved = prefs.getString(ssid, null)
         if (saved != null) {
             AlertDialog.Builder(this)
                 .setTitle(ssid)
                 .setMessage("Password tersimpan: $saved")
-                .setPositiveButton("Hubungkan") { _, _ -> connect(ssid, saved) }
+                .setPositiveButton("Hubungkan") { _, _ -> connect(ssid, saved, result) }
                 .setNeutralButton("Hapus") { _, _ ->
                     prefs.edit().remove(ssid).apply()
                     refreshSavedList()
                     refreshScanList()
-                    Toast.makeText(this, "Dihapus dari tersimpan", Toast.LENGTH_SHORT).show()
                 }
                 .setNegativeButton("Tutup", null)
                 .show()
             return
         }
-
         val input = EditText(this).apply {
-            hint = "Password WiFi (kosongkan jika jaringan terbuka)"
+            hint = "Password WiFi (kosongkan jika terbuka)"
         }
         AlertDialog.Builder(this)
             .setTitle("Hubungkan ke $ssid")
             .setView(input)
             .setPositiveButton("Hubungkan") { _, _ ->
-                connect(ssid, input.text.toString())
+                connect(ssid, input.text.toString(), result)
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
-    private fun connect(ssid: String, password: String) {
+    private fun connect(ssid: String, password: String, result: ScanResult?) {
         try {
             if (password.isNotEmpty() && password.length < 8) {
                 Toast.makeText(this, "Password WiFi minimal 8 karakter bro", Toast.LENGTH_LONG).show()
                 return
             }
 
+            val caps = result?.capabilities ?: ""
             val builder = WifiNetworkSpecifier.Builder().setSsid(ssid)
-            if (password.isNotEmpty()) builder.setWpa2Passphrase(password)
+
+            // Kunci ke router persis yang dipilih dari hasil scan
+            result?.BSSID?.let { bssid ->
+                try { builder.setBssid(MacAddress.fromString(bssid)) } catch (_: Exception) {}
+            }
+
+            if (password.isNotEmpty()) {
+                when {
+                    caps.contains("SAE") && !caps.contains("PSK") ->
+                        builder.setWpa3Passphrase(password)
+                    caps.contains("SAE") && caps.contains("PSK") ->
+                        builder.setWpa2Passphrase(password)
+                    else ->
+                        builder.setWpa2Passphrase(password)
+                }
+            }
 
             val request = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .setNetworkSpecifier(builder.build())
                 .build()
 
@@ -259,8 +269,6 @@ class MainActivity : AppCompatActivity() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     runOnUiThread {
-                        // === FASILITAS SIMPAN ===
-                        // SSID + password disimpan HANYA saat sukses terhubung
                         prefs.edit().putString(ssid, password).apply()
                         refreshSavedList()
                         refreshScanList()
@@ -274,10 +282,9 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onUnavailable() {
                     runOnUiThread {
-                        // Gagal = tidak disimpan
                         Toast.makeText(
                             this@MainActivity,
-                            "Gagal terhubung, tidak disimpan. Password salah atau dibatalkan",
+                            "Gagal terhubung, tidak disimpan",
                             Toast.LENGTH_LONG
                         ).show()
                     }
@@ -285,18 +292,10 @@ class MainActivity : AppCompatActivity() {
             }
             callback = cb
 
-            Toast.makeText(
-                this,
-                "Tunggu dialog dari sistem, lalu klik Hubungkan/Sambungkan",
-                Toast.LENGTH_LONG
-            ).show()
-            cm.requestNetwork(request, cb)
+            Toast.makeText(this, "Tunggu dialog sistem, pilih jaringannya", Toast.LENGTH_LONG).show()
+            cm.requestNetwork(request, cb, 30000)
         } catch (e: Exception) {
-            Toast.makeText(
-                this,
-                "Error: ${e.javaClass.simpleName} - ${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(this, "Error: ${e.javaClass.simpleName} - ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -304,8 +303,7 @@ class MainActivity : AppCompatActivity() {
         try { unregisterReceiver(receiver) } catch (_: Exception) {}
         callback?.let {
             try {
-                getSystemService(ConnectivityManager::class.java)
-                    .unregisterNetworkCallback(it)
+                getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it)
             } catch (_: Exception) {}
         }
         super.onDestroy()
