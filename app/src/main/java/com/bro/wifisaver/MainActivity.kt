@@ -293,9 +293,8 @@ class MainActivity : AppCompatActivity() {
                 "📤 Bagikan QR Code",
                 "🗑️ Hapus"
             )
-            AlertDialog.Builder(this)
-                .setTitle(ssid)
-                .setMessage("Password tersimpan: $saved")
+                        AlertDialog.Builder(this)
+                .setTitle("$ssid\nPassword: $saved")
                 .setItems(options) { _, which ->
                     when (which) {
                         0 -> connect(ssid, saved, result, hidden)
